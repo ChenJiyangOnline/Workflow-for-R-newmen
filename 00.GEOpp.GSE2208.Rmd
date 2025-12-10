@@ -1,0 +1,230 @@
+## 环境设定
+加载环境
+```{R}
+setwd("D:/【2023.06】骨质疏松.转录组")
+library(GEOquery)
+
+root_path <- "D:/【2023.06】骨质疏松.转录组"
+data_folder <- "07.Data"
+res_folder <- "08.Result"
+code_folder <- "03.Code"
+## 更改 data_folder 的本地地址
+setwd(file.path(root_path, data_folder))
+gse_number = "GSE2208"  ##TODO:GSE number
+if(!file.exists( str_c(gse_number, ".Rdata") )){dir.create(str_c(gse_number, ".Rdata"))}
+data_folder <- file.path(data_folder, str_c(gse_number, ".Rdata"))
+setwd(root_path)
+```
+
+## 数据下载
+下载 mRNA 数据集
+```{R}
+library(GEOquery)
+gse_number = "GSE2208"  ##TODO:GSE number
+setwd(file.path(root_path, data_folder)) 
+eSet <- getGEO(gse_number, 
+               destdir = '.', 
+               getGPL = F)
+class(eSet)
+length(eSet)
+eSet = eSet[[1]]
+#(1)提取表达矩阵exp
+exp <- exprs(eSet)
+exp[1:4,1:4]
+# exp = log2(exp+1)
+boxplot(exp)
+#(2)提取临床信息
+pd <- pData(eSet)
+#(3)调整pd的行名顺序与exp列名完全一致
+p = identical(rownames(pd),colnames(exp));p
+if(!p) exp = exp[,match(rownames(pd),colnames(exp))]
+#(4)提取芯片平台编号
+gpl_number <- eSet@annotation
+setwd(file.path(root_path, data_folder)) ## TODO: 存储路径
+save(list = c("root_path", "data_folder", "res_folder", "code_folder",
+              "gse_number", "pd", "exp", "gpl_number", "eSet"),
+     file = "step1output.Rdata")
+```
+
+对样本进行分组
+```{R}
+# Group(实验分组)和ids(探针注释)
+setwd(file.path(root_path, data_folder))
+rm(list = ls())  
+load(file = "step1output.Rdata")
+library(stringr)
+# 1.Group---匹配关键词，自行分类
+Group=ifelse(str_detect(pd$description.1,"high BMD"), ##TODO: 识别分组信息
+             "high BMD", "low BMD")
+
+#设置参考水平，指定levels，对照组在前，处理组在后
+Group = factor(Group, levels = c( "high BMD", "low BMD"))
+Group
+
+#2.探针注释的获取-----------------
+# 读取GPL平台的soft文件，按列取子集
+# 注：soft文件列名不统一，活学活用，有的表格里没有symbol列，也有的GPL平台没有提供注释
+a = getGEO(gpl_number,destdir = ".")
+b = a@dataTable@table
+```
+```{R}
+colnames(b)
+ids = b[,c("ID","Gene Symbol")]  ## TODO: GPL 属性
+colnames(ids) = c("probe_id","symbol")
+ids = ids[ids$symbol!="" & !str_detect(ids$symbol,"///"),]
+head(ids)
+setwd(file.path(root_path, data_folder))
+save(list = c("root_path", "data_folder", "res_folder", "code_folder",
+              "gse_number", "pd", "exp", "gpl_number",
+              "Group", "ids"), ## step2 新加入的
+     file = "step2output.Rdata")
+
+```
+
+数据预实验：
+  PCA聚类+热图。
+```{R} 
+setwd(file.path(root_path, data_folder)) ## TODO: setwd()
+rm(list = ls())  
+load(file = "step2output.Rdata")
+#输入数据：exp和Group
+#Principal Component Analysis
+# 1.PCA 图----
+library(FactoMineR)
+library(factoextra) 
+
+dat=as.data.frame(t(exp))
+dat.pca <- PCA(dat, graph = FALSE)
+pca_plot <- fviz_pca_ind(dat.pca,
+                         geom.ind = "point", # show points only (nbut not "text")
+                         col.ind = Group, # color by groups
+                         palette = c("#00AFBB", "#E7B800"),
+                         addEllipses = TRUE, # Concentration ellipses
+                         legend.title = "Groups"
+                         )
+pca_plot
+
+setwd(file.path(root_path, res_folder)) ## TODO: setwd()
+ggsave(plot = pca_plot,filename = paste0(gse_number,"_PCA.png"))
+setwd(file.path(root_path, data_folder)) ## TODO: setwd()
+save(pca_plot,file = "pca_plot.Rdata")
+
+# 2.top 100 sd 热图---- 
+cg=names(tail(sort(apply(exp,1,sd)),100))
+n=exp[cg,]
+
+# 直接画热图，对比不鲜明
+library(pheatmap)
+annotation_col=data.frame(group=Group)
+rownames(annotation_col)=colnames(n) 
+pheatmap(n,
+         show_colnames =F,
+         show_rownames = F,
+         annotation_col=annotation_col,
+         cluster_cols = F
+)
+
+# 按行标准化
+pheatmap(n,
+         show_colnames =F,
+         show_rownames = F,
+         annotation_col=annotation_col,
+         scale = "row",
+         breaks = seq(-3,3,length.out = 100)
+         ) 
+```
+pca 和 heatmap 都显示正常组和骨质疏松组的差别并不明显。
+
+导入基因列表
+```{R}
+library(readxl)
+setwd(file.path(root_path, data_folder))
+if(!file.exists("mito3.0.humans.xlsx")){
+  file.copy("../mito3.0.humans.xlsx","./mito3.0.humans.xlsx")
+}
+mito <- read_xlsx("mito3.0.humans.xlsx", sheet = 1)
+
+mito_gene <- mito$gene %>% strsplit(., ",")
+```
+
+差异分析
+```{R}
+# rm(list = ls()) 
+# load(file = "step2output.Rdata")
+#差异分析，用limma包来做
+#需要表达矩阵和Group，不需要改
+library(limma)
+design=model.matrix(~Group)
+fit=lmFit(exp,design)
+fit=eBayes(fit)
+deg=topTable(fit,coef=2,number = Inf)
+
+#为deg数据框添加几列
+#1.加probe_id列，把行名变成一列
+library(dplyr)
+deg <- mutate(deg,probe_id=rownames(deg))
+head(deg)
+#2.加上探针注释
+ids = ids[!duplicated(ids$symbol),]
+#其他去重方式在zz.去重.R
+ids$probe_id <- as.character(ids$probe_id)
+deg <- inner_join(deg,ids,by="probe_id")
+head(deg)
+nrow(deg)
+
+#3.加change列,标记上下调基因
+logFC_t=0
+P.Value_t = 0.05
+k1 = (deg$P.Value < P.Value_t)&(deg$logFC < -logFC_t)
+k2 = (deg$P.Value < P.Value_t)&(deg$logFC > logFC_t)
+deg <- mutate(deg,change = ifelse(k1,"down",ifelse(k2,"up","stable")))
+table(deg$change)
+#4.加ENTREZID列，用于富集分析（symbol转entrezid，然后inner_join）
+library(clusterProfiler)
+library(org.Hs.eg.db)
+s2e <- bitr(deg$symbol, 
+            fromType = "SYMBOL",
+            toType = "ENTREZID",
+            OrgDb = org.Hs.eg.db)#人类
+#其他物种http://bioconductor.org/packages/release/BiocViews.html#___OrgDb
+dim(deg)
+deg <- inner_join(deg,s2e,by=c("symbol"="SYMBOL"))
+dim(deg)
+length(unique(deg$symbol))
+setwd(file.path(root_path, data_folder))
+save(Group,deg,logFC_t,P.Value_t,gse_number,file = "step4output.Rdata")
+
+diff_gene <- deg %>% 
+  filter(change == "down" | change == "up")
+```
+
+差异分析中的是线粒体相关通路的基因
+```{R}
+## 整理 mito 相关信息到一个列表中
+mito <- list(mito = mito,
+             mito_gene = mito_gene,
+             mito_gene_diff = list())
+## 对 mito pathway gene 和 diff gene 做交集
+for(i in 1:nrow(mito$mito)){
+  mito$mito_gene_diff[[i]] <- intersect(diff_gene$symbol, mito$mito_gene[[i]])
+}
+```
+展示一下有差异的基因
+```{R}
+print(unlist(mito$mito_gene_diff))
+```
+展示将基因和展示在一起。
+```{R}
+temp <- sapply(mito$mito_gene_diff, function(x) {
+  if (length(x) == 1 && !is.na(x)) {
+    return(x)
+  } else {
+    return("")
+  }
+})
+cbind(temp, mito$mito$pathway) %>% data.frame() %>%  filter(temp != "")
+```
+
+
+
+
